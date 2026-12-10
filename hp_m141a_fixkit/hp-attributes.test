@@ -1,0 +1,12 @@
+{
+    NAME "Read HP printer identity"
+    TRANSFER length
+    OPERATION Get-Printer-Attributes
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR language attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR keyword requested-attributes printer-make-and-model
+    STATUS successful-ok
+    EXPECT printer-make-and-model OF-TYPE text WITH-VALUE "/[Hh][Pp].*[Mm](139-[Mm]?142|141[aA])/"
+}

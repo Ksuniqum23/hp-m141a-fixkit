@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=HP M141a First Aid
+Name[ru]=Аптечка HP M141a
+Comment=Check HP M141a printing problems
+Comment[ru]=Проверить проблемы печати HP M141a
+TryExec=hp-m141a-fixkit
+Exec=hp-m141a-fixkit
+Terminal=false
+Categories=Utility;HardwareSettings;
