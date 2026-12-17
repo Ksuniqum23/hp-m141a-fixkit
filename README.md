@@ -26,9 +26,9 @@ The launcher supports a **local Docker Engine on Linux**, run as your desktop us
 | --- | --- |
 | Desktop window | The current Wayland socket, or the local X11 socket and session authority file. On X11, the default authority path is `~/.Xauthority`. Set `XAUTHORITY` if your session stores it elsewhere. |
 | USB detection | Reads vendor and product IDs from Linux USB sysfs. |
-| Host services and discovery | Reads unit status over the host system bus. Uses local DNS-SD advertisements when available. |
+| Host services and discovery | Reads unit status over the host system bus and local DNS-SD advertisements when available. On AppArmor-enabled hosts, live mode passes `--security-opt apparmor=unconfined` so `systemctl` and `ippfind` are not blocked by `docker-default`; simulated and test runs stay confined. If `systemctl` is still unavailable, CUPS status falls back to `lpstat -r`. |
 | Printer response | Uses host networking to reach ipp-usb on the host loopback interface. |
-| CUPS queue | Uses `/run/cups/cups.sock` and the desktop user's UID. The launcher mounts `/run/cups` and `/etc/passwd` read-only so CUPS can identify the caller. Host CUPS policy controls queue administration. |
+| CUPS queue | Uses `/run/cups/cups.sock` and the desktop user's UID. The launcher mounts `/run/cups` and `/etc/passwd` read-only so CUPS can identify the caller, and passes the `/run/cups/certs` group via `--group-add` if the host user already belongs to it. Host CUPS policy controls queue administration. |
 
 Simulated launches use an isolated network and only share the display connection. The **State** selector lets you switch examples. Run `./run.sh --help` for the full scenario list. The demo and tests can run on a Linux desktop without a printer.
 

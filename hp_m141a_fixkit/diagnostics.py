@@ -17,6 +17,7 @@ class PrinterState:
     usb_present: bool = False
     cups_running: bool = False
     ipp_usb_running: bool = False
+    ipp_usb_status_unknown: bool = False
     queue_present: bool = False
     queue_paused: bool = False
     printer_reachable: bool = False
@@ -25,6 +26,12 @@ class PrinterState:
     jobs: tuple[str, ...] = ()
     evidence: list[str] = field(default_factory=list)
     queue_target_matches: bool = True
+
+
+class CheckError(RuntimeError):
+    def __init__(self, message: str, evidence: tuple[str, ...] = ()):
+        super().__init__(message)
+        self.evidence = evidence
 
 
 @dataclass
@@ -43,19 +50,37 @@ class SystemReader:
         return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace",
                               timeout=timeout, env={**os.environ, "LC_ALL": "C"})
 
-    def _service_running(self, service: str) -> bool:
-        result = self.run(["systemctl", "--system", "is-active", service])
-        if result.stdout.strip() in {"inactive", "failed", "deactivating", "unknown"}:
-            return False
-        result.check_returncode()
-        return result.stdout.strip() in {"active", "reloading", "activating"}
+    def _systemctl_active(self, service: str) -> tuple[Optional[bool], Optional[str]]:
+        try:
+            result = self.run(["systemctl", "--system", "is-active", service])
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, str(exc)
+        status = result.stdout.strip()
+        if status in {"active", "reloading", "activating"}:
+            return True, None
+        if status in {"inactive", "failed", "deactivating", "unknown"}:
+            return False, None
+        detail = result.stderr.strip() or status or f"exit status {result.returncode}"
+        return None, detail
+
+    def _cups_running_via_lpstat(self) -> tuple[Optional[bool], Optional[str]]:
+        try:
+            result = self.run(["lpstat", "-r"])
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, str(exc)
+        output = " ".join(part for part in (result.stdout.strip(), result.stderr.strip()) if part)
+        if re.search(r"\bscheduler is running\b", output, re.I):
+            return True, None
+        if re.search(r"\bscheduler is not running\b|connection refused|no such file", output, re.I):
+            return False, None
+        return None, output or f"exit status {result.returncode}"
 
     def _usb_present(self) -> bool:
         for device in Path("/sys/bus/usb/devices").iterdir():
             try:
                 vendor = (device / "idVendor").read_text().strip()
                 product = (device / "idProduct").read_text().strip()
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
                 continue  # USB interface entry or a device just unplugged
             if f"{vendor}:{product}".lower() == USB_ID:
                 return True
@@ -84,11 +109,23 @@ class SystemReader:
         state.cups_uri = result.stdout.partition(":")[2].strip()
         state.evidence.append(f"CUPS URI: {state.cups_uri}")
 
-    def _local_services(self) -> dict[str, int]:
+    def _local_services(self, evidence: Optional[list[str]] = None) -> dict[str, int]:
         try:
             result = self.run(["ippfind", "-T", "2", "_ipp._tcp", "--local", "--path", "^/ipp/print$",
                                "--exec", "/usr/bin/printf", "%s\\t%s\\n", "{service_name}", "{service_port}", ";"])
         except subprocess.TimeoutExpired:
+            if evidence is not None:
+                evidence.append("ippfind: timed out")
+            return {}
+        except OSError as exc:
+            if evidence is not None:
+                evidence.append(f"ippfind: {exc}")
+            return {}
+        if result.returncode not in {0, 1}:
+            detail = (result.stderr or "").strip() or f"exit status {result.returncode}"
+            if evidence is not None:
+                prefix = "" if detail.lower().startswith("ippfind:") else "ippfind: "
+                evidence.append(f"{prefix}{detail}")
             return {}
         services = {}
         for line in result.stdout.splitlines():
@@ -114,7 +151,7 @@ class SystemReader:
             if self._probe_port(target_port):
                 state.working_port = target_port
         if state.working_port is None:
-            services = self._local_services()
+            services = self._local_services(state.evidence)
             suffix = "._ipp._tcp.local"
             if uri.scheme in {"ipp", "dnssd"} and host.endswith(suffix):
                 target_port = services.get(host[:-len(suffix)])
@@ -133,16 +170,52 @@ class SystemReader:
     def read(self) -> PrinterState:
         state = PrinterState(usb_present=self._usb_present())
         state.evidence.append(f"USB {USB_ID}: {'present' if state.usb_present else 'absent'}")
+
+        cups_active, cups_err = self._systemctl_active("cups")
+        if cups_active is None:
+            if cups_err:
+                state.evidence.append(f"cups (systemctl): {cups_err}")
+            cups_active, lpstat_err = self._cups_running_via_lpstat()
+            if cups_active is None:
+                if not state.usb_present:
+                    return state
+                raise CheckError(lpstat_err or cups_err or "Cannot check CUPS status", tuple(state.evidence))
+            state.cups_running = cups_active
+            state.evidence.append(f"cups (lpstat -r): {'active' if state.cups_running else 'inactive'}")
+        else:
+            state.cups_running = cups_active
+            state.evidence.append(f"cups: {'active' if state.cups_running else 'inactive'}")
+
         if not state.usb_present:
+            if state.cups_running:
+                try:
+                    self._cups_queue(state)
+                except (OSError, subprocess.SubprocessError):
+                    pass
             return state
-        state.cups_running = self._service_running("cups")
-        state.ipp_usb_running = self._service_running("ipp-usb")
-        for name, running in [("cups", state.cups_running), ("ipp-usb", state.ipp_usb_running)]:
-            state.evidence.append(f"{name}: {'active' if running else 'inactive'}")
+
+        ipp_active, ipp_err = self._systemctl_active("ipp-usb")
+        if ipp_active is None:
+            state.ipp_usb_status_unknown = True
+            state.evidence.append(f"ipp-usb (systemctl): {ipp_err or 'unavailable'}")
+        else:
+            state.ipp_usb_running = ipp_active
+            state.evidence.append(f"ipp-usb: {'active' if state.ipp_usb_running else 'inactive'}")
+
         if state.cups_running:
-            self._cups_queue(state)
-        if state.ipp_usb_running and state.queue_present:
+            try:
+                self._cups_queue(state)
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or "").strip() or str(exc)
+                raise CheckError(detail, tuple(state.evidence)) from exc
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise CheckError(str(exc), tuple(state.evidence)) from exc
+
+        if state.queue_present and (state.ipp_usb_running or state.ipp_usb_status_unknown):
             self._find_printer(state)
+            if state.ipp_usb_status_unknown and state.printer_reachable:
+                state.ipp_usb_running = True
+                state.ipp_usb_status_unknown = False
         return state
 
 
@@ -160,7 +233,7 @@ class DiagnosticEngine:
             return Diagnosis("error", "usb_missing", tuple(state.evidence), "reconnect_usb")
         if not state.cups_running:
             return Diagnosis("error", "cups_stopped", tuple(state.evidence), "start_cups")
-        if not state.ipp_usb_running:
+        if not state.ipp_usb_running and not state.ipp_usb_status_unknown:
             return Diagnosis("warning", "ipp_usb_stopped", tuple(state.evidence), "start_ipp_usb")
         if not state.queue_present:
             return Diagnosis("warning", "queue_missing", tuple(state.evidence), "add_queue")
@@ -171,6 +244,8 @@ class DiagnosticEngine:
                 return Diagnosis("success", "queue_paused_printer_ready", tuple(state.evidence), "resume_queue")
             return Diagnosis("warning", "queue_paused", tuple(state.evidence), "check_usb_or_ipp_usb")
         if not state.printer_reachable:
+            if state.ipp_usb_status_unknown:
+                return Diagnosis("warning", "check_failed", tuple(state.evidence))
             return Diagnosis("warning", "printer_unreachable", tuple(state.evidence), "check_ipp_usb")
         if state.jobs:
             return Diagnosis("info", "printer_ready_jobs_present", tuple(state.evidence), "review_jobs")
@@ -179,7 +254,12 @@ class DiagnosticEngine:
     def check(self) -> Diagnosis:
         try:
             return self.evaluate(self.reader.read())
+        except CheckError as exc:
+            message = str(exc)
+            evidence = (*exc.evidence, message) if message and message not in exc.evidence else exc.evidence
+            return Diagnosis("warning", "check_failed", evidence)
         except subprocess.CalledProcessError as exc:
-            return Diagnosis("warning", "check_failed", (str(exc), exc.stderr or ""))
+            parts = tuple(part for part in (str(exc), (exc.stderr or "").strip()) if part)
+            return Diagnosis("warning", "check_failed", parts)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return Diagnosis("warning", "check_failed", (str(exc),))

@@ -5,8 +5,9 @@ from typing import Optional
 
 import gi
 
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk
 
 from .actions import resume_queue
 from .diagnostics import DiagnosticEngine, PrinterState
@@ -39,16 +40,18 @@ TEXT = {
         "address_changed": "HP отвечает по другому адресу или адрес очереди не подтверждён",
         "address_action": "Сверьте адрес HP_M141a в настройках принтеров с рабочим адресом внизу. После переподключения могли измениться порт или имя.",
         "check_failed": "Не удалось прочитать состояние",
-        "check_failed_action": "Подробности ошибки приведены ниже. Проверьте доступ к службам компьютера и повторите проверку.",
+        "check_failed_action": "Подробности ошибки приведены ниже. Если утилита запущена через Docker и виден отказ доступа (Access denied) к systemctl/D-Bus, выполните ./run.sh --build и запустите снова через ./run.sh.",
         "resume_error_action": "Проверьте права на управление HP_M141a в CUPS и повторите проверку.",
         "test_note": "Тестовый режим не обращается к вашему принтеру.",
-        "usb_missing_action": "Проверьте кабель и USB-порт, переподключите принтер и нажмите «Проверить». Не перезагружайте службы наугад.",
+        "copy_report": "Копировать отчёт",
+        "copied": "Скопировано",
+        "usb_missing_action": "Проверьте кабель и USB-порт. Если принтер завис на USB, выключите его питание на 10 секунд, включите снова или переподключите кабель, затем нажмите «Проверить». Не перезагружайте службы наугад.",
         "cups_action": "Запустите служебное действие для CUPS отдельно, например: sudo systemctl start cups",
         "ipp_action": "Запустите службу ipp-usb отдельно: sudo systemctl start ipp-usb",
         "queue_action": "Проверьте подключение принтера в приложении настройки принтеров или выполните ввод данных принтера заново.",
         "paused_ready_action": "Принтер отвечает, а очередь остановлена. Кнопка ниже возобновит HP_M141a.",
         "paused_not_ready_action": "Сначала проверьте кабель и USB-подключение, затем переподключите принтер. Адрес ipp-usb может смениться с 60000 на 60001.",
-        "unreachable_action": "Службы запущены и USB виден, но принтер не отвечает на IPP. Проверьте текущий порт и настройки ipp-usb. На этом принтере usb-max-interfaces = 1 помогло опросить сканер. Причина обрывов USB пока неизвестна.",
+        "unreachable_action": "Службы запущены и USB виден, но принтер не отвечает на IPP. Подождите 10–15 секунд после включения или перезапустите питание принтера и переподключите USB. Также проверьте текущий порт и настройки ipp-usb (на этом принтере usb-max-interfaces = 1 помогло опросить сканер).",
         "jobs_action": "Сначала проверьте на бумаге, сколько страниц вышло. Не повторяйте и не отменяйте задание, пока не узнаете, что было напечатано.",
         "ready_action": "Печать должна быть доступна. Можно отправить пробную страницу только если нужно; тестовая версия сама ничего не печатает.",
     },
@@ -78,16 +81,18 @@ TEXT = {
         "address_changed": "The HP responds, but the queue address could not be verified",
         "address_action": "Compare the HP_M141a address in printer settings with the working address below. The port or advertised name may have changed.",
         "check_failed": "Could not read the printer status",
-        "check_failed_action": "See the error details below. Check access to the host services and try again.",
+        "check_failed_action": "See the error details below. If running via Docker and systemctl/D-Bus reports Access denied, rebuild the image with ./run.sh --build and launch again with ./run.sh.",
         "resume_error_action": "Check your permission to manage HP_M141a in CUPS, then run Check again.",
         "test_note": "Test mode does not access or change your printer.",
-        "usb_missing_action": "Check the cable and USB port, reconnect the printer, then click Check. Do not restart services by guesswork.",
+        "copy_report": "Copy report",
+        "copied": "Copied",
+        "usb_missing_action": "Check the cable and USB port. If the printer's USB interface hung, power-cycle the printer for 10 seconds or reconnect the cable, then click Check. Do not restart services by guesswork.",
         "cups_action": "Run the CUPS action separately, for example: sudo systemctl start cups",
         "ipp_action": "Start ipp-usb separately: sudo systemctl start ipp-usb",
         "queue_action": "Check the printer in the desktop printer settings or add the printer again.",
         "paused_ready_action": "The printer responds and only the queue is stopped. You may explicitly resume this queue with the button below.",
         "paused_not_ready_action": "First check the cable and USB connection, then reconnect the printer. The ipp-usb port may change from 60000 to 60001.",
-        "unreachable_action": "The services run and USB is visible, but IPP does not respond. Check the current port and ipp-usb configuration. On this printer, usb-max-interfaces = 1 helped the scanner probe complete. The cause of repeated USB disconnects is still unknown.",
+        "unreachable_action": "The services run and USB is visible, but IPP does not respond. Wait 10–15 seconds after power-on, or power-cycle the printer and reconnect USB. Also check the current port and ipp-usb configuration (on this printer, usb-max-interfaces = 1 helped the scanner probe complete).",
         "jobs_action": "First check the printed pages. Do not repeat or cancel the job until you know how many pages came out.",
         "ready_action": "Printing should be available. Send a test page only if needed; this app does not print automatically.",
     },
@@ -173,6 +178,9 @@ class FixKitWindow(Gtk.ApplicationWindow):
         self.result_box.pack_start(self.action_frame, False, False, 0)
 
         self.evidence_frame = Gtk.Frame(label=TEXT["ru"]["evidence"])
+        self.evidence_scroll = Gtk.ScrolledWindow()
+        self.evidence_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.evidence_scroll.set_shadow_type(Gtk.ShadowType.NONE)
         self.evidence_label = Gtk.Label(xalign=0, yalign=0)
         self.evidence_label.set_line_wrap(True)
         self.evidence_label.set_selectable(True)
@@ -180,14 +188,23 @@ class FixKitWindow(Gtk.ApplicationWindow):
         self.evidence_label.set_margin_end(10)
         self.evidence_label.set_margin_top(8)
         self.evidence_label.set_margin_bottom(8)
-        self.evidence_frame.add(self.evidence_label)
+        self.evidence_scroll.add(self.evidence_label)
+        self.evidence_frame.add(self.evidence_scroll)
         self.result_box.pack_start(self.evidence_frame, True, True, 0)
+
+        bottom = Gtk.Box(spacing=12)
+        root.pack_end(bottom, False, False, 0)
+
+        self.copy_button = Gtk.Button(label=TEXT["ru"]["copy_report"])
+        self.copy_button.connect("clicked", self.on_copy_report)
+        self.copy_button.set_sensitive(False)
+        bottom.pack_start(self.copy_button, False, False, 0)
 
         self.resume_button = Gtk.Button(label=TEXT["ru"]["resume"])
         self.resume_button.connect("clicked", self.on_resume)
         self.resume_button.set_no_show_all(True)
         self.resume_button.hide()
-        root.pack_end(self.resume_button, False, False, 0)
+        bottom.pack_end(self.resume_button, False, False, 0)
 
         self.update_language_labels()
 
@@ -203,6 +220,7 @@ class FixKitWindow(Gtk.ApplicationWindow):
         self.check_button.set_label(self.t("check"))
         self.action_frame.set_label(self.t("action"))
         self.evidence_frame.set_label(self.t("evidence"))
+        self.copy_button.set_label(self.t("copy_report"))
         self.resume_button.set_label(self.t("resume"))
         self.test_note.set_text(self.t("test_note") if self.scenario_combo.get_active_id() != "live" else "")
 
@@ -216,6 +234,8 @@ class FixKitWindow(Gtk.ApplicationWindow):
 
     def on_scenario_changed(self, *_args):
         self.last_diagnosis = None
+        self.copy_button.set_sensitive(False)
+        self.copy_button.set_label(self.t("copy_report"))
         self.resume_button.hide()
         self.title_label.set_text("")
         self.action_label.set_text("")
@@ -235,6 +255,8 @@ class FixKitWindow(Gtk.ApplicationWindow):
 
     def run_in_background(self, operation):
         self.last_diagnosis = None
+        self.copy_button.set_sensitive(False)
+        self.copy_button.set_label(self.t("copy_report"))
         self.resume_button.hide()
         self.check_button.set_sensitive(False)
         self.scenario_combo.set_sensitive(False)
@@ -288,10 +310,23 @@ class FixKitWindow(Gtk.ApplicationWindow):
             action += "\n" + self.t("jobs_action")
         self.action_label.set_text(action)
         self.evidence_label.set_text("\n".join(diagnosis.evidence) if diagnosis.evidence else "—")
+        self.copy_button.set_label(self.t("copy_report"))
+        self.copy_button.set_sensitive(True)
         if diagnosis.action == "resume_queue":
             self.resume_button.show()
         else:
             self.resume_button.hide()
+
+    def format_report(self) -> str:
+        parts = [self.title_label.get_text(), self.action_label.get_text(), self.evidence_label.get_text()]
+        return "\n\n".join(part for part in parts if part)
+
+    def on_copy_report(self, *_args):
+        if not self.last_diagnosis:
+            return
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(self.format_report(), -1)
+        self.copy_button.set_label(self.t("copied"))
 
     def on_resume(self, *_args):
         if not self.last_diagnosis or self.last_diagnosis.action != "resume_queue":

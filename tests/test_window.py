@@ -62,3 +62,14 @@ class SimulatedWindowTests(unittest.TestCase):
         self.assertFalse(window.resume_button.get_visible())
         self.commands.assert_not_called()
         self.live_read.assert_not_called()
+
+    def test_copy_report_button_copies_diagnosis(self):
+        window = self.window
+        self.assertFalse(window.copy_button.get_sensitive())
+        window.check_button.clicked()
+        self.wait_for_result()
+        self.assertTrue(window.copy_button.get_sensitive())
+        window.copy_button.clicked()
+        self.assertEqual(window.copy_button.get_label(), window.t("copied"))
+        self.assertIn(window.title_label.get_text(), window.format_report())
+        self.assertIn("ipp-usb responded on port 60001", window.format_report())

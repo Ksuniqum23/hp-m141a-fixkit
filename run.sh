@@ -73,10 +73,23 @@ fi
 
 if [ "$scenario" = live ]; then
     set -- "$@" --network host -e CUPS_SERVER=/run/cups/cups.sock \
-        --mount type=bind,src=/etc/passwd,dst=/etc/passwd,readonly \
-        --mount type=bind,src=/run/dbus/system_bus_socket,dst=/run/dbus/system_bus_socket,readonly
+        --mount type=bind,src=/etc/passwd,dst=/etc/passwd,readonly
+    if [ -r /sys/module/apparmor/parameters/enabled ] && [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ]; then
+        set -- "$@" --security-opt apparmor=unconfined
+    fi
+    if [ -S /run/dbus/system_bus_socket ]; then
+        set -- "$@" --mount type=bind,src=/run/dbus/system_bus_socket,dst=/run/dbus/system_bus_socket,readonly
+    fi
     if [ -d /run/cups ]; then
         set -- "$@" --mount type=bind,src=/run/cups,dst=/run/cups,readonly
+        if [ -d /run/cups/certs ]; then
+            cups_gid=$(stat -c %g /run/cups/certs 2>/dev/null || true)
+            if [ -n "$cups_gid" ]; then
+                case " $(id -G) " in
+                    *" $cups_gid "*) set -- "$@" --group-add "$cups_gid" ;;
+                esac
+            fi
+        fi
     fi
 else
     set -- "$@" --network none

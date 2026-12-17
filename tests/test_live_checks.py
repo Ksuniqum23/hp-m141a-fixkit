@@ -53,3 +53,95 @@ class LiveChecksWithFakes(unittest.TestCase):
     def test_paused_queue_keeps_job_warning(self):
         state = replace(SCENARIOS["paused_ready"], jobs=("HP_M141a-42",))
         self.assertTrue(DiagnosticEngine().evaluate(state).has_jobs)
+
+    def test_systemctl_access_denied_falls_back_to_lpstat_and_ipp_probe(self):
+        reader = SystemReader()
+
+        def fake_run(argv, timeout=4):
+            if argv[:3] == ["systemctl", "--system", "is-active"]:
+                return subprocess.CompletedProcess(argv, 1, "", "Failed to retrieve unit state: Access denied\n")
+            if argv == ["lpstat", "-r"]:
+                return subprocess.CompletedProcess(argv, 0, "scheduler is running\n", "")
+            if argv == ["lpstat", "-p", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "printer HP_M141a disabled since Thu 17 Dec 2026 -\n", "")
+            if argv == ["lpstat", "-o", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv == ["lpstat", "-v", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "device for HP_M141a: ipp://localhost:60001/ipp/print\n", "")
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        with patch.object(reader, "_usb_present", return_value=True), \
+             patch.object(reader, "run", side_effect=fake_run), \
+             patch.object(reader, "_probe_port", side_effect=lambda port: port == 60001):
+            diagnosis = DiagnosticEngine(reader).check()
+        self.assertEqual(diagnosis.code, "queue_paused_printer_ready")
+        self.assertEqual(diagnosis.action, "resume_queue")
+        self.assertIn("cups (lpstat -r): active", diagnosis.evidence)
+        self.assertIn("HP IPP: ipp://localhost:60001/ipp/print", diagnosis.evidence)
+
+    def test_systemctl_access_denied_detects_stopped_cups_via_lpstat(self):
+        reader = SystemReader()
+
+        def fake_run(argv, timeout=4):
+            if argv[:3] == ["systemctl", "--system", "is-active"]:
+                return subprocess.CompletedProcess(argv, 1, "", "Failed to retrieve unit state: Access denied\n")
+            if argv == ["lpstat", "-r"]:
+                return subprocess.CompletedProcess(argv, 0, "scheduler is not running\n", "")
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        with patch.object(reader, "_usb_present", return_value=True), \
+             patch.object(reader, "run", side_effect=fake_run):
+            diagnosis = DiagnosticEngine(reader).check()
+        self.assertEqual(diagnosis.code, "cups_stopped")
+        self.assertIn("cups (lpstat -r): inactive", diagnosis.evidence)
+
+    def test_systemctl_access_denied_with_unreachable_printer_preserves_evidence(self):
+        reader = SystemReader()
+
+        def fake_run(argv, timeout=4):
+            if argv[:3] == ["systemctl", "--system", "is-active"]:
+                return subprocess.CompletedProcess(argv, 1, "", "Failed to retrieve unit state: Access denied\n")
+            if argv == ["lpstat", "-r"]:
+                return subprocess.CompletedProcess(argv, 0, "scheduler is running\n", "")
+            if argv == ["lpstat", "-p", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "printer HP_M141a is idle.  enabled since Thu 17 Dec 2026\n", "")
+            if argv == ["lpstat", "-o", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv == ["lpstat", "-v", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "device for HP_M141a: ipp://HP%20M141a._ipp._tcp.local/\n", "")
+            if argv[0] == "ippfind":
+                return subprocess.CompletedProcess(argv, 2, "", "ippfind: Unable to use Bonjour: Access denied\n")
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        with patch.object(reader, "_usb_present", return_value=True), \
+             patch.object(reader, "run", side_effect=fake_run), \
+             patch.object(reader, "_probe_port", return_value=False):
+            diagnosis = DiagnosticEngine(reader).check()
+        self.assertEqual(diagnosis.code, "check_failed")
+        self.assertIsNone(diagnosis.action)
+        self.assertIn("USB 03f0:0372: present", diagnosis.evidence)
+        self.assertIn("cups (lpstat -r): active", diagnosis.evidence)
+        self.assertIn("ipp-usb (systemctl): Failed to retrieve unit state: Access denied", diagnosis.evidence)
+        self.assertIn("ippfind: Unable to use Bonjour: Access denied", diagnosis.evidence)
+        self.assertIn("No matching HP IPP response", diagnosis.evidence)
+
+    def test_usb_missing_still_reports_waiting_jobs(self):
+        reader = SystemReader()
+
+        def fake_run(argv, timeout=4):
+            if argv == ["systemctl", "--system", "is-active", "cups"]:
+                return subprocess.CompletedProcess(argv, 0, "active\n", "")
+            if argv == ["lpstat", "-p", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "printer HP_M141a is idle.  enabled since Thu 17 Dec 2026\n", "")
+            if argv == ["lpstat", "-o", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "HP_M141a-77 ksu 1024 Thu 17 Dec 2026\n", "")
+            if argv == ["lpstat", "-v", "HP_M141a"]:
+                return subprocess.CompletedProcess(argv, 0, "device for HP_M141a: ipp://HP%20M141a._ipp._tcp.local/\n", "")
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        with patch.object(reader, "_usb_present", return_value=False), \
+             patch.object(reader, "run", side_effect=fake_run):
+            diagnosis = DiagnosticEngine(reader).check()
+        self.assertEqual(diagnosis.code, "usb_missing")
+        self.assertTrue(diagnosis.has_jobs)
+        self.assertIn("HP_M141a-77 ksu 1024 Thu 17 Dec 2026", diagnosis.evidence)
