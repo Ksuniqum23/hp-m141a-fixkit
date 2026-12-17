@@ -1,0 +1,9 @@
+**
+!run.py
+!hp_m141a_fixkit
+hp_m141a_fixkit/**
+!hp_m141a_fixkit/*.py
+!hp_m141a_fixkit/*.test
+!tests
+tests/**
+!tests/*.py
